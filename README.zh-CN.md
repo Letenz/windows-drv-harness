@@ -159,7 +159,7 @@ guest 凭据可保存在本机配置中，或使用 `${env:VAR_NAME}` 引用。�
 
 - [Skill 使用说明](skills/windows-drv-harness/SKILL.md)与[恢复手册](skills/windows-drv-harness/references/detailed-runbook.md)。
 - [windbg-mcp](https://github.com/Letenz/windbg-mcp)：内置原生调试 bridge；[构建清单](skills/windows-drv-harness/windbg-mcp/build-manifest.json)记录源码来源和二进制哈希。
-- [vmware-mcp](skills/windows-drv-harness/vmware-mcp)：可选底层操作 submodule；高层流程直接调用 `vmrun`。
+- [ZacharyZcR/vmware-mcp](https://github.com/ZacharyZcR/vmware-mcp)：第三方项目，作为可选的底层操作 submodule 引入，并非本仓库维护。高层流程直接调用 `vmrun`。
 
 ## License
 

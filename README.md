@@ -208,7 +208,7 @@ and `glm-5.3-flash`.
 
 - [Skill instructions](skills/windows-drv-harness/SKILL.md) and [recovery runbook](skills/windows-drv-harness/references/detailed-runbook.md).
 - [windbg-mcp](https://github.com/Letenz/windbg-mcp): the bundled native debugger bridge. The [build manifest](skills/windows-drv-harness/windbg-mcp/build-manifest.json) records source provenance and binary hashes.
-- [vmware-mcp](skills/windows-drv-harness/vmware-mcp): optional raw-operation submodule; the high-level path calls `vmrun` directly.
+- [ZacharyZcR/vmware-mcp](https://github.com/ZacharyZcR/vmware-mcp): a third-party project included as an optional raw-operation submodule, not maintained by this repository. The high-level path calls `vmrun` directly.
 
 ## License
 
