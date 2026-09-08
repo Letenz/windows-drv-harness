@@ -27,9 +27,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vmrun")
     parser.add_argument("--vmmon")
     parser.add_argument("--windbg")
+    parser.add_argument("--kd")
+    parser.add_argument("--debugger-mode", choices=("windbg", "kd"), help="Host-wide debugger mode for new sessions")
     parser.add_argument("--msbuild")
-    parser.add_argument("--password-env", help="Store ${env:NAME} instead of prompting")
-    parser.add_argument("--keep-password", action="store_true")
+    password_options = parser.add_mutually_exclusive_group()
+    password_options.add_argument("--password-env", help="Store ${env:NAME} instead of prompting")
+    password_options.add_argument("--password-stdin", action="store_true", help="Read one password line from stdin without echoing it")
+    password_options.add_argument("--keep-password", action="store_true")
     parser.add_argument("--make-default", action="store_true")
     return parser.parse_args()
 
@@ -68,6 +72,10 @@ def main() -> int:
         if not ns.password_env.replace("_", "a").isalnum() or ns.password_env[0].isdigit():
             raise ValueError("--password-env must be an environment variable name")
         password = "${env:" + ns.password_env + "}"
+    elif ns.password_stdin:
+        password = sys.stdin.readline().rstrip("\r\n")
+        if not password:
+            raise ValueError("guest password input is empty")
     elif ns.keep_password and existing_guest.get("admin_password"):
         password = existing_guest["admin_password"]
     else:
@@ -86,10 +94,13 @@ def main() -> int:
         ("vmrun_path", ns.vmrun),
         ("vmmon64_path", ns.vmmon),
         ("windbg_path", ns.windbg),
+        ("kd_path", ns.kd),
         ("msbuild_path", ns.msbuild),
     ):
         if value:
             config["host"][key] = str(Path(value).resolve())
+    if ns.debugger_mode:
+        config["host"]["debugger_mode"] = ns.debugger_mode
 
     config["targets"][ns.target] = {
         "vmx_path": str(Path(ns.vmx).resolve()),

@@ -5,6 +5,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'powershell-env.ps1')
 $source = (Resolve-Path -LiteralPath $SourceSkillDir).Path
 $plan = [pscustomobject]@{
   source = $source
@@ -48,6 +49,7 @@ foreach ($directory in @("scripts", "references", "windbg-mcp")) {
   $sourceDirectory = Join-Path $source $directory
   foreach ($item in Get-ChildItem -LiteralPath $sourceDirectory -Recurse -File) {
     $relative = $item.FullName.Substring($sourceDirectory.Length).TrimStart('\')
+    if ($relative -match '(^|\\)__pycache__(\\|$)' -or $item.Extension -eq '.pyc') { continue }
     $destinationFile = Join-Path $target $relative
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destinationFile) | Out-Null
     try {

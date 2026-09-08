@@ -12,6 +12,8 @@
     "vmrun_path": "",
     "vmmon64_path": "",
     "windbg_path": "",
+    "kd_path": "",
+    "debugger_mode": "windbg",
     "msbuild_path": "",
     "symbols_path": "",
     "_comment": [

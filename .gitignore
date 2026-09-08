@@ -52,6 +52,8 @@ session_snapshots/
 *.dmp
 test-output/
 crash-dumps/
+# Local evaluation reports; keep test code and fixtures versioned.
+/tests/*-results.json
 
 # Patch rejects
 *.rej

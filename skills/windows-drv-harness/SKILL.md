@@ -20,8 +20,10 @@ are available.
 5. Read `status`, `passed`, evidence, and `next_action`; do not infer success
    from a window, screenshot, or process alone.
 
-`driver_test` owns the whole VM test cycle and always attempts to restore the
-target's baseline before returning.
+`driver_test` starts each test from baseline and attempts reset after startup
+or test failure. `passed=true` requires both verified test evidence and a
+successful reset. `test_passed` reports the test alone; `cleanup_ok` reports
+cleanup. On `cleanup_failed`, call `lab_reset` before another test.
 
 For an intentionally crashing sample:
 
@@ -32,6 +34,8 @@ driver_test(expect="success")
 ```
 
 A successful crash run must contain a WinDbg bugcheck and probable culprit.
+A fault report includes the function, source location, access type/address
+and stack when the debugger provides them. Base the repair on that evidence.
 A successful fixed run must show service create/start/stop/delete, module load
 and unload evidence, and `cleanup.status=reverted`.
 
@@ -41,19 +45,28 @@ and unload evidence, and `cleanup.status=reverted`.
   credentials.
 - `lab_doctor`: read-only readiness check. Follow its `failed_checks` and
   `next_action` exactly.
-- `lab_start`: open an interactive target-scoped WinDbg session. Ordinary
+- `lab_start`: open a target-scoped debugger session in the configured mode. Ordinary
   build/test loops can skip this because `driver_test` starts the lab itself.
 - `driver_build`: select an MSBuild compatible with the installed WDK and
   return the generated `.sys` path.
 - `driver_test`: deploy and exercise a driver, collect debugger evidence, and
   reset the VM.
-- `debug_run`: run one targeted WinDbg command only when `driver_test`
-  evidence is insufficient.
+- `debug_run`: run targeted WinDbg commands only when `driver_test`
+  evidence is insufficient. It breaks into only the selected VM when needed;
+  the target stays paused unless the commands explicitly resume it.
 - `lab_reset`: restore only the selected target after an interrupted or
   interactive session.
 
-Do not call `debug_run` for routine load/unload checks already implemented by
-`driver_test`.
+Read `result_log` or `evidence.crash_log` if returned evidence is insufficient.
+The crashed session has already been reset when `driver_test` returns;
+`debug_run` is for a separately started interactive session. Do not use it for
+routine load/unload checks already implemented by `driver_test`.
+
+For `debug_run`, separate commands with semicolons or actual newlines. Put `g`
+or stepping in a separate call or last. On failure, inspect per-command
+`results` and partial `output` (under `details.result` in an error). Later
+commands are skipped; earlier effects remain. A timeout may leave a single
+DbgEng command executing: never blindly repeat the batch.
 
 ## Configuration
 
@@ -78,10 +91,22 @@ Guest credentials are target-specific. They may be plaintext in this local
 file or `${env:VAR_NAME}`. Never print or commit them.
 
 To add or update a target, run `scripts/configure_target.py`; it prompts for
-the password without putting it on the command line. Then run
+the password without putting it on the command line. Headless agents can use
+`--password-stdin` and pass the user's secret through stdin, outside model
+messages and command arguments. Ask the user for missing VM-specific fields;
+do not infer them from other VMs or example configuration. Then run
 `scripts/setup-host.ps1`. That script self-elevates when required, configures
 VirtualKD for harness-managed WinDbg, records bounded-discovery tool paths,
 and ensures one global `vmmon64.exe` process.
+
+`host.debugger_mode` selects `windbg` (GUI, default for old configs) or `kd`
+(background kernel debugger, no console window). Set it with
+`scripts/setup-host.ps1 -DebuggerMode kd`; use `windbg` to switch back.
+`host.kd_path` is discovered next to WinDbg or in the SDK debugger directory.
+Do not substitute CDB: it is for user-mode debugging. Both modes use the same
+MCP tools and baseline snapshots. Keep vmmon visible for manual host control.
+On `debugger_mode_changed`, reset only the selected target before starting
+the new mode; a config change must not silently restart a live session.
 
 ## MCP Setup
 
@@ -114,8 +139,9 @@ large set of raw VMware tools.
   parallel; startup is briefly serialized so VirtualKD pipe ownership remains
   unambiguous.
 - `vmmon64.exe` is host-global. Configure/restart it during host setup, not at
-  the beginning of every target session.
-- Never close another target's WinDbg or restore another target's snapshot.
+  the beginning of every target session. Launch it visibly and reuse the
+  existing instance; never kill it just to recover its window.
+- Never close another target's WinDbg/KD or restore another target's snapshot.
 - On a failed gate, follow `next_action` and retry once after a concrete fix.
   If the same gate remains blocked, report it instead of improvising.
 - Never expose passwords, API keys, tokens, or unredacted local config.
@@ -130,4 +156,5 @@ windbg-mcp endpoint. Normal driver tasks should not load it.
 
 Return the selected target, build result, test status, key WinDbg evidence,
 and final cleanup state. Keep command logs on disk and return their path rather
-than pasting large raw output.
+than pasting large raw output. Keep observed warnings separate from unverified
+causes; do not invent an explanation for a timeout or missing evidence.

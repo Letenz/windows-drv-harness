@@ -10,6 +10,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'powershell-env.ps1')
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cli = Join-Path $scriptDir "harness_cli.py"
 $python = $null

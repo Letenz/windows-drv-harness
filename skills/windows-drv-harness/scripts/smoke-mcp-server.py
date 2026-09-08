@@ -34,11 +34,10 @@ def send(process: subprocess.Popen[str], payload: dict) -> None:
 def command_for(server: str, pipe: str | None) -> list[str]:
     skill = Path(__file__).resolve().parents[1]
     if server == "harness":
-        return [sys.executable, str(skill / "scripts" / "harness_mcp.py")]
+        return [sys.executable, "-B", str(skill / "scripts" / "harness_mcp.py")]
     if server == "windbg":
-        native = skill / "windbg-mcp" / "windbg-mcp-v2.exe"
-        if not native.is_file():
-            native = skill / "windbg-mcp" / "windbg-mcp.exe"
+        from harness_core import select_native_host
+        native = select_native_host(skill)
         command = [str(native)]
         if pipe:
             command += ["--pipe", pipe]

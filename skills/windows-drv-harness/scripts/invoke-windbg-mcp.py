@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from harness_core import select_native_host
+
 
 def read_json_line(proc: subprocess.Popen[str]) -> dict:
     line = proc.stdout.readline() if proc.stdout else ""
@@ -94,7 +96,6 @@ def build_arguments(tool: str, raw_json: str | None, raw_args: list[str]) -> dic
 
 def main() -> int:
     skill_dir = Path(__file__).resolve().parents[1]
-    default_server = skill_dir / "windbg-mcp" / "windbg-mcp.exe"
 
     parser = argparse.ArgumentParser(
         description="Call one bundled windbg-mcp tool and print the JSON response."
@@ -102,12 +103,12 @@ def main() -> int:
     parser.add_argument("tool", help="Tool name, e.g. wm_session or wm_run_cmd")
     parser.add_argument("args", nargs="*", help="Plain argument. For wm_run_cmd this becomes cmd.")
     parser.add_argument("--json", help="Tool arguments as a JSON object.")
-    parser.add_argument("--server", default=str(default_server), help="Path to windbg-mcp.exe.")
+    parser.add_argument("--server", help="Path to windbg-mcp.exe; defaults to the verified bundle.")
     parser.add_argument("--pipe", help="Target-specific pipe name or endpoint.")
     ns = parser.parse_args()
 
     arguments = build_arguments(ns.tool, ns.json, ns.args)
-    response = call_tool(Path(ns.server), ns.pipe, ns.tool, arguments)
+    response = call_tool(Path(ns.server) if ns.server else select_native_host(skill_dir), ns.pipe, ns.tool, arguments)
     print(json.dumps(response, ensure_ascii=False, indent=2))
     return 0
 

@@ -23,6 +23,9 @@
         "vmrun_path": { "type": "string" },
         "vmmon64_path": { "type": "string" },
         "windbg_path": { "type": "string" },
+        "kd_path": { "type": "string" },
+        "debugger_mode": { "type": "string", "enum": ["windbg", "kd"], "default": "windbg",
+          "description": "windbg opens a GUI; kd runs the kernel debugger without a console window. CDB is user-mode only." },
         "msbuild_path": { "type": "string" },
         "symbols_path": { "type": "string" },
         "_comment": {

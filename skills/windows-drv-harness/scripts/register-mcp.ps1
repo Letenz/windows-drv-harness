@@ -7,6 +7,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'powershell-env.ps1')
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $server = Join-Path $scriptDir "harness_mcp.py"
 
@@ -35,15 +36,17 @@ if (-not (Test-Path -LiteralPath $server -PathType Leaf)) {
 }
 $codex = Get-Command codex -ErrorAction SilentlyContinue
 if (-not $codex) { throw "Codex CLI was not found; register the printed command manually." }
+# MCP management does not use model reasoning; keep newer app preferences intact.
+$codexOptions = @("-c", 'model_reasoning_effort="xhigh"')
 $python = Get-HealthyPython
 $name = "windows-drv-harness"
-$serverArgs = @($python.Prefix) + @($server)
-$manualParts = @("codex", "mcp", "add", $name, "--", ('"' + $python.File + '"')) + @($serverArgs | ForEach-Object { '"' + $_ + '"' })
+$serverArgs = @($python.Prefix) + @("-B", $server)
+$manualParts = @("codex", "-c", 'model_reasoning_effort="xhigh"', "mcp", "add", $name, "--", ('"' + $python.File + '"')) + @($serverArgs | ForEach-Object { '"' + $_ + '"' })
 $manual = $manualParts -join " "
 
 $savedPreference = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
-$before = & $codex.Source mcp list 2>&1 | Out-String
+$before = & $codex.Source @codexOptions mcp list 2>&1 | Out-String
 $listExitCode = $LASTEXITCODE
 $ErrorActionPreference = $savedPreference
 if ($listExitCode -ne 0) {
@@ -62,20 +65,20 @@ if (-not $Apply) {
 }
 
 if ($exists -and $Force) {
-  & $codex.Source mcp remove $name
+  & $codex.Source @codexOptions mcp remove $name
   if ($LASTEXITCODE -ne 0) { throw "Could not remove existing $name registration." }
   $exists = $false
 }
 if (-not $exists) {
   $arguments = @("mcp", "add", $name, "--", $python.File) + $serverArgs
-  & $codex.Source @arguments
+  & $codex.Source @codexOptions @arguments
   if ($LASTEXITCODE -ne 0) { throw "Could not register $name." }
 }
 $removedLegacy = @()
 if ($RemoveLegacyRaw) {
   foreach ($legacyName in @("windbg-mcp", "vmware")) {
     if ($before -match "(?m)^\s*$([regex]::Escape($legacyName))\s") {
-      & $codex.Source mcp remove $legacyName
+      & $codex.Source @codexOptions mcp remove $legacyName
       if ($LASTEXITCODE -ne 0) { throw "Could not remove legacy MCP registration: $legacyName" }
       $removedLegacy += $legacyName
     }
@@ -83,7 +86,7 @@ if ($RemoveLegacyRaw) {
 }
 $savedPreference = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
-$after = & $codex.Source mcp list 2>&1 | Out-String
+$after = & $codex.Source @codexOptions mcp list 2>&1 | Out-String
 $afterExitCode = $LASTEXITCODE
 $ErrorActionPreference = $savedPreference
 if ($afterExitCode -ne 0) { throw "Codex MCP list failed after registration." }

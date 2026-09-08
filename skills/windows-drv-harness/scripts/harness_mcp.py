@@ -30,7 +30,7 @@ TOOLS = [
     },
     {
         "name": "lab_start",
-        "description": "Restore and start one target, bind a unique VirtualKD pipe, launch WinDbg, and verify the debugger session.",
+        "description": "Restore and start one target, bind a unique VirtualKD pipe, launch the configured WinDbg GUI or background KD, and verify the debugger session.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -56,7 +56,7 @@ TOOLS = [
     },
     {
         "name": "driver_test",
-        "description": "Run a complete driver load test and always restore the target baseline. Use expect=crash before fixing a seeded bug and expect=success after rebuilding.",
+        "description": "Run a driver load test from baseline and attempt reset on startup/test failure. passed=true requires verified load/crash evidence and successful cleanup. Use expect=crash to reproduce a known failing driver and expect=success after rebuilding.",
         "inputSchema": {
             "type": "object",
             "required": ["sys_path", "service_name", "expect"],
@@ -71,7 +71,7 @@ TOOLS = [
     },
     {
         "name": "debug_run",
-        "description": "Run one targeted WinDbg command against a running target session. Use only when driver_test evidence is insufficient.",
+        "description": "Run targeted WinDbg commands, breaking into only the selected VM when needed. It stays paused unless commands explicitly resume it. Separate with semicolons or actual newlines; g/step must be last. On failure inspect details.result. Timeout is not cancellation: do not blindly retry. Use when driver_test evidence is insufficient.",
         "inputSchema": {
             "type": "object",
             "required": ["command"],
@@ -95,7 +95,32 @@ TOOLS = [
 ]
 
 
+def validate_arguments(name: str, args: Any) -> None:
+    tool = next((item for item in TOOLS if item["name"] == name), None)
+    if tool is None:
+        raise HarnessError("tool_unknown", f"Unknown harness tool: {name}", "Use an exact name from tools/list.")
+    if not isinstance(args, dict):
+        raise HarnessError("invalid_arguments", "Tool arguments must be an object.", "Use the tool's inputSchema.")
+    schema = tool["inputSchema"]
+    errors = [f"Missing {key}" for key in schema.get("required", []) if key not in args]
+    for key, value in args.items():
+        field = schema["properties"].get(key)
+        if not field:
+            errors.append(f"Unknown field {key}")
+            continue
+        expected = str if field["type"] == "string" else int
+        if type(value) is not expected:
+            errors.append(f"{key} must be {field['type']}")
+        elif ("enum" in field and value not in field["enum"]
+              or "minimum" in field and value < field["minimum"]
+              or "maximum" in field and value > field["maximum"]):
+            errors.append(f"{key} is outside its allowed values")
+    if errors:
+        raise HarnessError("invalid_arguments", "; ".join(errors), "Correct the listed fields and retry this tool.")
+
+
 def tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    validate_arguments(name, args)
     harness = Harness()
     target = args.get("target")
     handlers: dict[str, Callable[[], dict[str, Any]]] = {
@@ -167,11 +192,11 @@ def handle(message: dict[str, Any]) -> dict[str, Any] | None:
     if method == "tools/call":
         params = message.get("params", {})
         name = str(params.get("name", ""))
-        args = params.get("arguments") or {}
+        args = params.get("arguments", {})
         try:
             payload = tool_call(name, args)
         except HarnessError as exc:
-            payload = exc.result(args.get("target"))
+            payload = exc.result(args.get("target") if isinstance(args, dict) else None)
         except Exception as exc:
             payload = {
                 "ok": False,

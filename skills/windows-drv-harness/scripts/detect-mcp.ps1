@@ -1,4 +1,5 @@
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'powershell-env.ps1')
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $smoke = Join-Path $scriptDir "smoke-mcp-server.py"
 
@@ -39,7 +40,7 @@ if ($codex) {
   $savedPreference = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
   try {
-    $codexText = (& $codex.Source mcp list 2>&1 | Out-String)
+    $codexText = (& $codex.Source -c 'model_reasoning_effort="xhigh"' mcp list 2>&1 | Out-String)
     $codexListOk = ($LASTEXITCODE -eq 0)
   } catch {
     $codexText = $_.Exception.Message

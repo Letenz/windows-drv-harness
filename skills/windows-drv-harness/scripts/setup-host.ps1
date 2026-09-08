@@ -7,11 +7,14 @@ param(
     }
   ),
   [string]$SkillDir = (Split-Path -Parent $PSScriptRoot),
+  [ValidateSet('windbg', 'kd')]
+  [string]$DebuggerMode,
   [switch]$Elevated,
   [string]$ResultPath
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'powershell-env.ps1')
 
 function Test-Administrator {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -38,6 +41,7 @@ if (-not (Test-Administrator)) {
     "-ResultPath", (Quote-Argument $resultFile),
     "-Elevated"
   ) -join " "
+  if ($DebuggerMode) { $arguments += " -DebuggerMode $DebuggerMode" }
   $process = Start-Process -FilePath "powershell.exe" -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList $arguments
   $process.WaitForExit()
   if (Test-Path -LiteralPath $resultFile) {
@@ -70,6 +74,11 @@ $config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom
 if ($config.version -ne 2 -or -not $config.host) {
   throw "setup-host.ps1 requires a version 2 user config."
 }
+if (-not $DebuggerMode) {
+  $DebuggerMode = $(if ($config.host.debugger_mode) { $config.host.debugger_mode } else { 'windbg' })
+}
+if ($DebuggerMode -notin @('windbg', 'kd')) { throw 'host.debugger_mode must be windbg or kd, not CDB (user-mode only).' }
+$DebuggerMode = $DebuggerMode.ToLowerInvariant()
 
 function First-ExistingFile {
   param([object[]]$Candidates)
@@ -146,6 +155,15 @@ $windbg = First-ExistingFile @(
   "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\windbg.exe",
   "C:\Program Files\Windows Kits\10\Debuggers\x64\windbg.exe"
 )
+$kd = First-ExistingFile @(
+  $config.host.kd_path,
+  $env:KD_PATH,
+  $(if ($windbg) { Join-Path (Split-Path -Parent $windbg) 'kd.exe' }),
+  $(if ($monitor.ToolsPath) { Join-Path $monitor.ToolsPath 'kd.exe' }),
+  "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\kd.exe",
+  "C:\Program Files\Windows Kits\10\Debuggers\x64\kd.exe"
+)
+$debugger = $(if ($DebuggerMode -eq 'kd') { $kd } else { $windbg })
 
 $driverKit16 = Test-Path -LiteralPath "C:\Program Files (x86)\Windows Kits\10\build\bin\Microsoft.DriverKit.Build.Tasks.16.0.dll"
 $driverKit17 = Test-Path -LiteralPath "C:\Program Files (x86)\Windows Kits\10\build\bin\Microsoft.DriverKit.Build.Tasks.17.0.dll"
@@ -167,7 +185,7 @@ $msbuild = First-ExistingFile $msbuildCandidates
 
 if (-not $vmrun) { throw "vmrun.exe was not found by bounded probing. Add host.vmrun_path to $ConfigPath." }
 if (-not $vmmon) { throw "vmmon64.exe was not found by bounded probing. Add host.vmmon64_path to $ConfigPath." }
-if (-not $windbg) { throw "Classic windbg.exe was not found. Add host.windbg_path to $ConfigPath." }
+if (-not $debugger) { throw "Debugger $DebuggerMode.exe was not found. Add host.$($DebuggerMode)_path to $ConfigPath." }
 if (-not $msbuild) { throw "No MSBuild installation matches the installed WDK DriverKit tasks. Add host.msbuild_path to $ConfigPath." }
 
 $skillDirResolved = (Resolve-Path -LiteralPath $SkillDir).Path
@@ -177,15 +195,27 @@ if (-not (Test-Path -LiteralPath $mcpext -PathType Leaf)) {
 }
 
 $registryPath = "HKLM:\Software\VirtualKD-Redux\Monitor"
-$template = "`"$windbg`" -b -c `".load $mcpext; !mcpext.start; g`" -k com:pipe,port=`$(pipename),resets=0,reconnect"
+$template = "`"$debugger`" -b -c `".load $mcpext; !mcpext.start; g`" -k com:pipe,port=`$(pipename),resets=0,reconnect"
 $needsRegistryChange = (
   -not $monitor -or
   $monitor.DebuggerType -ne 2 -or
   $monitor.AutoInvokeDebugger -ne 0 -or
   $monitor.InitialBreakIn -ne 1 -or
-  $monitor.WaitForOS -ne 1 -or
-  $monitor.CustomDebuggerTemplate -ne $template
+  $monitor.WaitForOS -ne 1
 )
+
+# The automatic-launch template is inactive in manual mode; a skill path
+# change alone must not restart a monitor serving another VM.
+if ($needsRegistryChange -or $runningVmmon.Count -gt 1) {
+  $knownPipes = @($config.targets.PSObject.Properties | ForEach-Object {
+    [IO.Path]::GetFileName([string]$_.Value.kd_pipe)
+  })
+  $otherPipes = @(Get-ChildItem -LiteralPath '\\.\pipe\' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -like 'kd_*' -and $_.Name -notlike '*_VirtualKD_svc_*' -and $_.Name -notin $knownPipes })
+  if ($otherPipes.Count -gt 0 -or @(Get-Process windbg,kd -ErrorAction SilentlyContinue).Count -gt 0) {
+    throw "VirtualKD host settings require a monitor restart, but other debug sessions are present. Finish those sessions before host setup."
+  }
+}
 
 if ($needsRegistryChange) {
   New-Item -Path $registryPath -Force | Out-Null
@@ -203,13 +233,15 @@ if ($needsRegistryChange -or $vmmonProcesses.Count -gt 1) {
   $vmmonProcesses = @()
 }
 if ($vmmonProcesses.Count -eq 0) {
-  Start-Process -FilePath $vmmon -WindowStyle Hidden
+  Start-Process -FilePath $vmmon -WindowStyle Normal
   Start-Sleep -Seconds 1
 }
 $vmmonProcesses = @(Get-Process vmmon64 -ErrorAction SilentlyContinue)
 if ($vmmonProcesses.Count -ne 1) {
   throw "Expected exactly one vmmon64.exe after setup; found $($vmmonProcesses.Count)."
 }
+. (Join-Path $PSScriptRoot 'vmmon-window.ps1')
+$vmmonWindowVisible = Show-VmmonWindow -ProcessId $vmmonProcesses[0].Id
 
 function Set-ConfigProperty {
   param([object]$Object, [string]$Name, [object]$Value)
@@ -222,7 +254,9 @@ function Set-ConfigProperty {
 
 Set-ConfigProperty $config.host "vmrun_path" $vmrun
 Set-ConfigProperty $config.host "vmmon64_path" $vmmon
-Set-ConfigProperty $config.host "windbg_path" $windbg
+if ($windbg) { Set-ConfigProperty $config.host "windbg_path" $windbg }
+if ($kd) { Set-ConfigProperty $config.host "kd_path" $kd }
+Set-ConfigProperty $config.host "debugger_mode" $DebuggerMode
 Set-ConfigProperty $config.host "msbuild_path" $msbuild
 $json = $config | ConvertTo-Json -Depth 20
 $encoding = New-Object Text.UTF8Encoding($false)
@@ -230,15 +264,24 @@ $encoding = New-Object Text.UTF8Encoding($false)
 
 $result = [pscustomobject]@{
   ok = $true
+  is_admin = (Test-Administrator)
   status = "host_ready"
   config_path = (Resolve-Path -LiteralPath $ConfigPath).Path
   vmrun_path = $vmrun
   vmmon64_path = $vmmon
   windbg_path = $windbg
+  kd_path = $kd
+  debugger_mode = $DebuggerMode
+  debugger_path = $debugger
   msbuild_path = $msbuild
   vmmon_pid = $vmmonProcesses[0].Id
+  vmmon_window_visible = $vmmonWindowVisible
   virtualkd_registry_updated = $needsRegistryChange
-  next_action = "Run harness_cli.py doctor for the selected target."
+  next_action = $(if ($vmmonWindowVisible) {
+    "Run harness_cli.py doctor for the selected target."
+  } else {
+    "Host setup is ready, but vmmon UI could not be shown. Restore it from the system tray if needed; do not restart a monitor serving active sessions. Run harness_cli.py doctor."
+  })
 } | ConvertTo-Json -Depth 4
 if ($ResultPath) {
   [IO.File]::WriteAllText($ResultPath, $result + "`r`n", $encoding)

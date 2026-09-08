@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import ctypes
+import hashlib
 import json
 import locale
 import os
@@ -18,6 +19,7 @@ import re
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterator
@@ -116,6 +118,22 @@ def default_config_path() -> Path:
     return Path(override).expanduser() if override else data_dir() / "config.json"
 
 
+def select_native_host(skill_dir: Path) -> Path:
+    directory = skill_dir / "windbg-mcp"
+    manifest_path = directory / "build-manifest.json"
+    expected = None
+    if manifest_path.is_file():
+        expected = json.loads(manifest_path.read_text(encoding="utf-8-sig")).get("artifacts", {}).get("windbg-mcp.exe")
+    for name in ("windbg-mcp-v2.exe", "windbg-mcp.exe"):
+        candidate = directory / name
+        if candidate.is_file() and (not expected or hashlib.sha256(candidate.read_bytes()).hexdigest().lower() == expected.lower()):
+            return candidate
+    if expected:
+        raise HarnessError("bundle_hash_mismatch", "No native MCP executable matches the bundle manifest.",
+                           "Reinstall this skill's complete windbg-mcp bundle and retry lab_doctor.")
+    return directory / "windbg-mcp.exe"
+
+
 def normalize_pipe(value: str) -> tuple[str, str]:
     raw = (value or "").strip().strip('"')
     if raw.lower().startswith(PIPE_PREFIX.lower()):
@@ -155,8 +173,9 @@ def load_config(path: str | Path | None = None) -> tuple[dict[str, Any], Path]:
         raise HarnessError(
             "config_missing",
             f"User configuration does not exist: {config_path}",
-            "Run configure-target.ps1 once, then retry lab_doctor.",
-            {"config_path": str(config_path)},
+            "Ask the user for the VMX path, baseline snapshot, KD pipe and guest account; "
+            "run scripts/configure_target.py with those values, then retry lab_doctor.",
+            {"config_path": str(config_path), "setup_script": str(Path(__file__).with_name("configure_target.py"))},
         )
     try:
         config = json.loads(config_path.read_text(encoding="utf-8-sig"))
@@ -164,24 +183,27 @@ def load_config(path: str | Path | None = None) -> tuple[dict[str, Any], Path]:
         raise HarnessError(
             "config_invalid",
             "The user configuration is not valid JSON.",
-            "Fix or recreate the config with configure-target.ps1.",
+            "Fix the JSON or recreate the config with scripts/configure_target.py.",
             {"config_path": str(config_path), "reason": str(exc)},
         ) from exc
 
+    if not isinstance(config, dict):
+        raise HarnessError("config_invalid", "Config must be a JSON object.",
+                           "Recreate the config with scripts/configure_target.py.")
     if "targets" not in config and "vm" in config:
         config = migrate_legacy_config(config)
     if config.get("version") != CONFIG_VERSION:
         raise HarnessError(
             "config_version",
             f"Expected config version {CONFIG_VERSION}.",
-            "Run migrate-config.ps1 or recreate the user config.",
+            "Use the version 2 example and scripts/configure_target.py to recreate the user config.",
             {"config_path": str(config_path)},
         )
     if not isinstance(config.get("host"), dict) or not isinstance(config.get("targets"), dict):
         raise HarnessError(
             "config_invalid",
             "Config must contain host and targets objects.",
-            "Recreate the config with configure-target.ps1.",
+            "Recreate the config with scripts/configure_target.py.",
         )
     return config, config_path.resolve()
 
@@ -252,6 +274,13 @@ class Harness:
             )
         guest = profile.get("guest", {})
         host = self.config.get("host", {})
+        debugger_mode = host.get("debugger_mode", "windbg")
+        if debugger_mode not in ("windbg", "kd"):
+            raise HarnessError(
+                "debugger_mode_invalid", "host.debugger_mode must be windbg or kd.",
+                "Use kd for background kernel debugging. CDB is a user-mode debugger.",
+            )
+        windbg = self._find_windbg(host)
         pipe_name, pipe_endpoint = normalize_pipe(profile.get("mcp_pipe") or derived_pipe(name))
         kd_pipe_name = ""
         kd_pipe_endpoint = ""
@@ -272,17 +301,14 @@ class Harness:
             "mcpext": str(self.skill_dir / "windbg-mcp" / "mcpext.dll"),
             "vmrun": self._find_vmrun(host),
             "vmmon": self._find_vmmon(host),
-            "windbg": self._find_windbg(host),
+            "windbg": windbg,
+            "debugger_mode": debugger_mode,
+            "debugger_path": self._find_kd(host, windbg) if debugger_mode == "kd" else windbg,
             "msbuild": self._find_msbuild(host),
         }
 
     def _bundled_windbg_mcp(self) -> Path:
-        directory = self.skill_dir / "windbg-mcp"
-        for name in ("windbg-mcp-v2.exe", "windbg-mcp.exe"):
-            candidate = directory / name
-            if candidate.is_file():
-                return candidate
-        return directory / "windbg-mcp.exe"
+        return select_native_host(self.skill_dir)
 
     def _first_existing(self, values: list[str | None]) -> str:
         for value in values:
@@ -341,6 +367,17 @@ class Harness:
                 r"C:\Program Files\Windows Kits\10\Debuggers\x64\windbg.exe",
             ]
         )
+
+    def _find_kd(self, host: dict[str, Any], windbg: str = "") -> str:
+        tools_path = self._registry_value(r"SOFTWARE\VirtualKD-Redux\Monitor", "ToolsPath")
+        return self._first_existing([
+            str(host.get("kd_path", "")),
+            os.environ.get("KD_PATH"),
+            str(Path(windbg).with_name("kd.exe")) if windbg else None,
+            str(Path(tools_path) / "kd.exe") if tools_path else None,
+            r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\kd.exe",
+            r"C:\Program Files\Windows Kits\10\Debuggers\x64\kd.exe",
+        ])
 
     def _find_msbuild(self, host: dict[str, Any]) -> str:
         explicit = self._first_existing(
@@ -409,6 +446,7 @@ class Harness:
             "vmrun": bool(ctx["vmrun"]),
             "vmmon_path": bool(ctx["vmmon"]),
             "windbg": bool(ctx["windbg"]),
+            "debugger": bool(ctx["debugger_path"]),
             "windbg_mcp": Path(ctx["windbg_mcp"]).is_file(),
             "mcpext": Path(ctx["mcpext"]).is_file(),
             "msbuild": bool(ctx["msbuild"]),
@@ -440,7 +478,7 @@ class Harness:
             "guest_deploy_dir",
             "vmrun",
             "vmmon_path",
-            "windbg",
+            "debugger",
             "windbg_mcp",
             "mcpext",
             "one_vmmon_running",
@@ -449,11 +487,19 @@ class Harness:
         ]
         ready = all(checks[name] for name in required)
         failed = [name for name in required if not checks[name]]
-        next_action = (
-            "Call lab_start for this target."
-            if ready
-            else "Run setup-host.ps1 for host checks, then fix the listed target fields and retry lab_doctor."
-        )
+        target_checks = {"vmx", "snapshot_name", "kd_pipe", "guest_user", "guest_password",
+                         "guest_deploy_dir", "snapshot_exists"}
+        if ready:
+            next_action = (
+                "Call driver_build, then driver_test. Use lab_start only for interactive debugging."
+                if checks["msbuild"] else
+                "A prebuilt .sys can be tested with driver_test. Install matching MSBuild/WDK before driver_build."
+            )
+        elif target_checks.intersection(failed):
+            next_action = ("Ask the user to confirm the failed target fields, update them with "
+                           "scripts/configure_target.py, then retry lab_doctor.")
+        else:
+            next_action = "Run scripts/setup-host.ps1 for the failed host checks, then retry lab_doctor."
         return {
             "ok": ready,
             "status": "ready" if ready else "not_ready",
@@ -461,6 +507,8 @@ class Harness:
             "config_path": str(self.config_path),
             "mcp_pipe": ctx["pipe_endpoint"],
             "kd_pipe": ctx["kd_pipe_endpoint"],
+            "debugger_mode": ctx["debugger_mode"],
+            "debugger_path": ctx["debugger_path"],
             "checks": checks,
             "failed_checks": failed,
             "snapshot_names": snapshots,
@@ -468,22 +516,63 @@ class Harness:
             "next_action": next_action,
         }
 
-    def start(self, requested: str | None = None, timeout_seconds: int = 120) -> dict[str, Any]:
+    def start(self, requested: str | None = None, timeout_seconds: int = 120,
+              *, fresh: bool = False) -> dict[str, Any]:
+        recoveries: list[dict[str, Any]] = []
+        for attempt in range(2):
+            try:
+                result = self._start_once(requested, timeout_seconds, fresh=fresh)
+                result["startup_recovery"] = recoveries
+                return result
+            except HarnessError as exc:
+                if attempt or exc.code not in {
+                    "debugger_exited", "windbg_bridge_timeout", "debugger_not_attached", "kd_pipe_timeout",
+                }:
+                    exc.details["startup_recovery"] = recoveries
+                    raise
+                failure = exc.result(requested)
+                # A retry uses a newly restored VM and released KD pipe, not the failed session.
+                try:
+                    failure["cleanup"] = self.reset(requested)
+                except HarnessError as cleanup_error:
+                    cleanup_error.details["startup_error"] = failure
+                    raise
+                recoveries.append(failure)
+                fresh = True
+        raise AssertionError("unreachable")
+
+    def _start_once(self, requested: str | None = None, timeout_seconds: int = 120,
+                    *, fresh: bool = False) -> dict[str, Any]:
         ctx = self._context(requested)
         self._require_start_fields(ctx)
 
         state = self._read_state(ctx["name"])
+        if fresh and state.get("status") in ("running", "starting", "cleanup_failed"):
+            self.reset(ctx["name"])
+            state = {}
         if (
             state.get("status") == "running"
             and pipe_exists(ctx["pipe_name"])
-            and pid_running(int(state.get("windbg_pid", 0)))
+            and pid_running(int(state.get("debugger_pid", state.get("windbg_pid", 0))))
         ):
+            if state.get("debugger_mode", "windbg") != ctx["debugger_mode"]:
+                raise HarnessError(
+                    "debugger_mode_changed", "The active session uses a different debugger mode.",
+                    "Call lab_reset for this target, then lab_start to apply the configured mode.",
+                    {"active_mode": state.get("debugger_mode", "windbg"),
+                     "configured_mode": ctx["debugger_mode"]},
+                )
             session = self._windbg_call(ctx, "wm_session", {}, 15)
+            if not session.get("attached"):
+                raise HarnessError("debugger_not_attached", "The saved session is no longer attached.",
+                                   "Call lab_reset for this target, then retry lab_start.")
             return {
                 "ok": True,
                 "status": "already_running",
                 "target": ctx["name"],
                 "mcp_pipe": ctx["pipe_endpoint"],
+                "debugger_mode": ctx["debugger_mode"],
+                "debugger_pid": state.get("debugger_pid", state.get("windbg_pid")),
                 "session": session,
                 "next_action": "Call driver_test or debug_run for this target.",
             }
@@ -504,8 +593,9 @@ class Harness:
 
             if self._vm_is_running(ctx):
                 self._vmrun(ctx, ["stop", ctx["vmx_path"], "hard"], "stop target VM")
-                if ctx["kd_pipe_name"]:
-                    wait_for_pipe_absent(ctx["kd_pipe_name"], 15)
+            if ctx["kd_pipe_name"] and not wait_for_pipe_absent(ctx["kd_pipe_name"], 15):
+                raise HarnessError("kd_pipe_release_timeout", "The stopped VM's KD pipe is still present.",
+                                   "Inspect the target's VirtualKD connection before retrying lab_start.")
             existing_pipes = set(main_kd_pipes())
             self._vmrun(
                 ctx,
@@ -536,26 +626,33 @@ class Harness:
             log_path = self.log_dir / (
                 f"{safe_file_name(ctx['name'])}-{time.strftime('%Y%m%d-%H%M%S')}.log"
             )
-            command = f".load {ctx['mcpext']}; !mcpext.start {ctx['pipe_name']}; g"
-            win_args = [
-                ctx["windbg"],
-                "-logo",
-                str(log_path),
-                "-b",
-                "-c",
-                command,
-                "-k",
-                f"com:pipe,port={kd_pipe},resets=0,reconnect",
-            ]
-            win_proc = subprocess.Popen(win_args, close_fds=True)
-            if not wait_for_pipe(ctx["pipe_name"], timeout_seconds):
-                terminate_pid(win_proc.pid)
-                raise HarnessError(
-                    "windbg_bridge_timeout",
-                    "WinDbg started but the target MCP endpoint did not appear.",
-                    "Inspect the returned WinDbg log, then run lab_reset before retrying.",
-                    {"log_path": str(log_path), "kd_pipe": kd_pipe},
-                )
+            win_proc = self._launch_debugger(ctx, log_path, kd_pipe)
+            console_log = str(log_path.with_suffix(".console.log")) if ctx["debugger_mode"] == "kd" else None
+            self._write_state(ctx["name"], {
+                "version": 1, "target": ctx["name"], "status": "starting",
+                "windbg_pid": win_proc.pid, "log_path": str(log_path),
+                "debugger_pid": win_proc.pid, "debugger_mode": ctx["debugger_mode"],
+                "debugger_console_log": console_log,
+                "mcp_pipe": ctx["pipe_endpoint"], "kd_pipe": kd_pipe,
+            })
+            bridge_deadline = time.monotonic() + timeout_seconds
+            while not pipe_exists(ctx["pipe_name"]):
+                if win_proc.poll() is not None:
+                    raise HarnessError(
+                        "debugger_exited", "The debugger exited before its MCP endpoint became ready.",
+                        "Inspect the returned debugger logs and the target's VirtualKD connection.",
+                        {"log_path": str(log_path), "debugger_console_log": console_log,
+                         "debugger_mode": ctx["debugger_mode"], "exit_code": win_proc.returncode},
+                    )
+                if time.monotonic() >= bridge_deadline:
+                    terminate_pid(win_proc.pid)
+                    raise HarnessError(
+                        "windbg_bridge_timeout", "The debugger started but its MCP endpoint did not appear.",
+                        "Inspect the returned debugger logs, then run lab_reset before retrying.",
+                        {"log_path": str(log_path), "debugger_console_log": console_log,
+                         "debugger_mode": ctx["debugger_mode"], "kd_pipe": kd_pipe},
+                    )
+                time.sleep(0.25)
 
             session: dict[str, Any] = {}
             deadline = time.time() + timeout_seconds
@@ -586,6 +683,9 @@ class Harness:
                 "kd_pipe": kd_pipe,
                 "mcp_pipe": ctx["pipe_endpoint"],
                 "windbg_pid": win_proc.pid,
+                "debugger_pid": win_proc.pid,
+                "debugger_mode": ctx["debugger_mode"],
+                "debugger_console_log": console_log,
                 "log_path": str(log_path),
                 "started_at": int(time.time()),
             }
@@ -597,6 +697,9 @@ class Harness:
                 "kd_pipe": kd_pipe,
                 "mcp_pipe": ctx["pipe_endpoint"],
                 "windbg_pid": win_proc.pid,
+                "debugger_pid": win_proc.pid,
+                "debugger_mode": ctx["debugger_mode"],
+                "debugger_console_log": console_log,
                 "log_path": str(log_path),
                 "session": session,
                 "next_action": "Call driver_test or debug_run for this target.",
@@ -606,16 +709,28 @@ class Harness:
         ctx = self._context(requested)
         if not command.strip():
             raise HarnessError("command_required", "WinDbg command is empty.", "Pass a non-empty command.")
-        result = self._windbg_call(
-            ctx,
-            "wm_run_cmd",
-            {"cmd": command, "timeout_ms": timeout_ms},
-            max(15, timeout_ms // 1000 + 10),
-        )
+        arguments = {"cmd": command, "timeout_ms": timeout_ms}
+        response_timeout = max(15, timeout_ms // 1000 + 10)
+        break_result = None
+        try:
+            result = self._windbg_call(ctx, "wm_run_cmd", arguments, response_timeout)
+        except HarnessError as exc:
+            failure = exc.details.get("result", {})
+            # Only this pre-execution rejection is safe to retry after break-in.
+            if (failure.get("err", {}).get("code") != "target_running"
+                    or failure.get("commands_executed", 0) != 0
+                    or failure.get("execution_may_continue", False)):
+                raise
+            break_timeout = min(timeout_ms, 30000)
+            break_result = self._windbg_call(
+                ctx, "wm_break_in", {"timeout_ms": break_timeout}, max(15, break_timeout // 1000 + 10),
+            )
+            result = self._windbg_call(ctx, "wm_run_cmd", arguments, response_timeout)
         return {
             "ok": True,
             "status": "command_complete",
             "target": ctx["name"],
+            "break_in": break_result,
             "result": result,
             "next_action": "Continue debugging or call lab_reset when finished.",
         }
@@ -664,7 +779,17 @@ class Harness:
             for path in binaries
             if path.resolve() not in before or path.stat().st_mtime > before[path.resolve()]
         ]
-        selected = changed[0] if changed else (binaries[0] if binaries else None)
+        candidates = changed or binaries
+        by_hash: dict[str, Path] = {}
+        for candidate in candidates:
+            by_hash.setdefault(hashlib.sha256(candidate.read_bytes()).hexdigest(), candidate)
+        if len(by_hash) > 1:
+            raise HarnessError(
+                "driver_output_ambiguous", "The build produced multiple different .sys files.",
+                "Build the intended driver .vcxproj directly or remove stale outputs, then retry.",
+                {"candidates": [str(path.resolve()) for path in by_hash.values()]},
+            )
+        selected = next(iter(by_hash.values()), None)
         if not selected:
             raise HarnessError(
                 "driver_output_missing",
@@ -677,6 +802,8 @@ class Harness:
             "status": "driver_built",
             "solution_path": str(solution),
             "sys_path": str(selected.resolve()),
+            "sha256": hashlib.sha256(selected.read_bytes()).hexdigest(),
+            "pdb_path": str(selected.with_suffix(".pdb")) if selected.with_suffix(".pdb").is_file() else None,
             "configuration": configuration,
             "platform": platform,
             "msbuild_path": msbuild,
@@ -693,192 +820,225 @@ class Harness:
     ) -> dict[str, Any]:
         ctx = self._context(requested)
         if expect not in ("crash", "success"):
-            raise HarnessError(
-                "invalid_expectation",
-                "expect must be crash or success.",
-                "Use crash for the seeded failing run and success after the fix.",
-            )
+            raise HarnessError("invalid_expectation", "expect must be crash or success.",
+                               "Use crash for a known failing run and success after the fix.")
         driver = Path(sys_path).resolve()
-        if not driver.is_file():
-            raise HarnessError(
-                "driver_missing",
-                f"Driver binary does not exist: {driver}",
-                "Build the driver and pass the absolute .sys path.",
-            )
+        if not driver.is_file() or driver.suffix.lower() != ".sys":
+            raise HarnessError("driver_missing", f"Driver binary does not exist or is not a .sys: {driver}",
+                               "Build the driver and pass the returned absolute sys_path.")
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", service_name):
-            raise HarnessError(
-                "invalid_service",
-                "Service name contains unsupported characters.",
-                "Use letters, digits, dot, underscore, or dash.",
-            )
-
-        self.start(ctx["name"])
-        evidence: dict[str, Any] = {}
-        cleanup: dict[str, Any] | None = None
+            raise HarnessError("invalid_service", "Service name contains unsupported characters.",
+                               "Use letters, digits, dot, underscore, or dash.")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", driver.stem):
+            raise HarnessError("invalid_module", "Driver filename cannot be used as a WinDbg module filter.",
+                               "Use a .sys filename containing letters, digits, underscores or dashes.")
+        # Reject incomplete configuration before any operation can change the VM.
+        self._require_start_fields(ctx)
+        run_id = uuid.uuid4().hex
+        evidence: dict[str, Any] = {
+            "driver": {"sys_path": str(driver), "sha256": hashlib.sha256(driver.read_bytes()).hexdigest(),
+                       "module_name": driver.stem, "service_name": service_name},
+        }
+        started = False
         try:
-            session = self._windbg_call(ctx, "wm_session", {}, 15)
-            if str(session.get("exec_status", "")).upper() not in ("GO", "RUNNING"):
-                self._windbg_call(ctx, "wm_run_cmd", {"cmd": "g", "timeout_ms": 5000}, 15)
-
-            self._wait_for_tools(ctx, 120)
-            deploy_dir = str(ctx["guest"].get("deploy_dir", ""))
-            guest_path = str(PureWindowsPath(deploy_dir) / driver.name)
-            copy_result = self._vmrun_guest(
-                ctx,
-                ["copyFileFromHostToGuest", ctx["vmx_path"], str(driver), guest_path],
-                "copy driver to guest",
-                timeout=90,
-            )
-            evidence["copy"] = copy_result.summary()
-
-            self._run_sc(ctx, ["delete", service_name], "delete stale driver service", check=False)
-            create = self._run_sc(
-                ctx,
-                [
-                    "create",
-                    service_name,
-                    "type=",
-                    "kernel",
-                    "start=",
-                    "demand",
-                    "binPath=",
-                    guest_path,
-                ],
-                "create driver service",
-            )
-            evidence["create"] = create.summary()
-            if expect == "crash":
-                start_box: dict[str, Any] = {}
-
-                def start_driver() -> None:
-                    try:
-                        start_box["result"] = self._run_sc(
-                            ctx,
-                            ["start", service_name],
-                            "start driver service",
-                            check=False,
-                            timeout=12,
-                        )
-                    except Exception as exc:
-                        start_box["error"] = str(exc)
-
-                start_thread = threading.Thread(target=start_driver, daemon=True)
-                start_thread.start()
-                event: dict[str, Any] = {}
-                deadline = time.time() + 90
-                last_session: dict[str, Any] = {}
-                while time.time() < deadline:
-                    last_session = self._windbg_call(ctx, "wm_session", {}, 15)
-                    if last_session.get("bugcheck"):
-                        event = {"kind": "bugcheck", "data": last_session["bugcheck"]}
-                        break
-                    time.sleep(1)
-                if not event:
-                    raise HarnessError(
-                        "bugcheck_timeout",
-                        "The expected crash did not reach a WinDbg bugcheck state.",
-                        "Inspect the service start result and debugger session before retrying.",
-                        {"session": last_session},
-                    )
-                start_thread.join(15)
-                start_result = start_box.get("result")
-                evidence["start"] = (
-                    start_result.summary()
-                    if isinstance(start_result, CommandOutput)
-                    else {
-                        "exit_code": None,
-                        "timed_out": start_thread.is_alive(),
-                        "output": start_box.get("error", "guest command ended with the crash"),
-                    }
-                )
-                raw_path = self.log_dir / f"{safe_file_name(ctx['name'])}-crash-{int(time.time())}.txt"
-                report = self._windbg_call(
-                    ctx,
-                    "wm_analyze_crash",
-                    {"output_file": str(raw_path)},
-                    150,
-                )
-                report.pop("raw", None)
-                evidence["event"] = event
-                evidence["crash"] = report
-                evidence["crash_log"] = str(raw_path)
-                return {
-                    "ok": True,
-                    "passed": bool(report.get("bugcheck")),
-                    "status": "expected_crash_observed",
-                    "target": ctx["name"],
-                    "expect": expect,
-                    "evidence": evidence,
-                    "next_action": "Patch the root cause, rebuild, then call driver_test with expect=success.",
-                }
-
-            start_result = self._run_sc(
-                ctx,
-                ["start", service_name],
-                "start driver service",
-                check=False,
-                timeout=60,
-            )
-            evidence["start"] = start_result.summary()
-            if start_result.exit_code != 0:
-                raise HarnessError(
-                    "driver_start_failed",
-                    "The driver did not start successfully and no crash was expected.",
-                    "Inspect evidence.start and the debugger state before retrying.",
-                    {"start": start_result.summary()},
-                )
-            self._windbg_call(ctx, "wm_break_in", {"timeout_ms": 30000}, 45)
-            loaded = self._windbg_call(
-                ctx, "wm_run_cmd", {"cmd": f"lm m {service_name}", "timeout_ms": 30000}, 45
-            )
-            evidence["module_loaded"] = loaded
-            self._windbg_call(ctx, "wm_run_cmd", {"cmd": "g", "timeout_ms": 5000}, 15)
-            stopped = self._run_sc(ctx, ["stop", service_name], "stop driver service")
-            deleted = self._run_sc(ctx, ["delete", service_name], "delete driver service")
-            evidence["stop"] = stopped.summary()
-            evidence["delete"] = deleted.summary()
-            self._windbg_call(ctx, "wm_break_in", {"timeout_ms": 30000}, 45)
-            unloaded = self._windbg_call(
-                ctx, "wm_run_cmd", {"cmd": f"lm m {service_name}", "timeout_ms": 30000}, 45
-            )
-            evidence["module_after_unload"] = unloaded
-            self._windbg_call(ctx, "wm_run_cmd", {"cmd": "g", "timeout_ms": 5000}, 15)
-            loaded_present = service_name.lower() in str(loaded.get("output", "")).lower()
-            unloaded_absent = service_name.lower() not in str(unloaded.get("output", "")).lower()
-            evidence["verification"] = {
-                "module_loaded": loaded_present,
-                "module_unloaded": unloaded_absent,
-            }
-            if not loaded_present or not unloaded_absent:
-                raise HarnessError(
-                    "module_verification_failed",
-                    "Service commands completed, but WinDbg module evidence did not prove load and unload.",
-                    "Inspect module_loaded/module_after_unload output and retry after a concrete fix.",
-                    {"verification": evidence["verification"]},
-                )
-            return {
-                "ok": True,
-                "passed": True,
-                "status": "driver_cycle_passed",
-                "target": ctx["name"],
-                "expect": expect,
-                "evidence": evidence,
-                "next_action": "The test passed; inspect cleanup to confirm the VM returned to baseline.",
-            }
+            startup = self.start(ctx["name"], fresh=True)
+            evidence["startup"] = {key: startup[key] for key in (
+                "status", "log_path", "startup_recovery", "debugger_mode", "debugger_pid", "debugger_console_log",
+            ) if key in startup}
+            started = True
+            outcome = self._exercise_driver(ctx, driver, service_name, expect, evidence)
+        except Exception as exc:
+            outcome = self._test_error(exc, ctx["name"])
+            if started and "crash" not in evidence:
+                try:
+                    if self._capture_crash(ctx, evidence):
+                        outcome["status"] = "unexpected_crash"
+                        outcome["next_action"] = "Inspect evidence.crash, fix the driver, rebuild and retest."
+                except Exception as diagnostic_error:
+                    evidence["diagnostic_error"] = self._test_error(diagnostic_error, ctx["name"])
         finally:
             try:
                 cleanup = self.reset(ctx["name"])
-            except Exception as exc:  # cleanup failure must not hide primary evidence
-                cleanup = {
-                    "ok": False,
-                    "status": "cleanup_failed",
-                    "message": str(exc),
-                    "next_action": "Call lab_reset for this target.",
-                }
+            except Exception as exc:
+                cleanup = self._test_error(exc, ctx["name"])
+                cleanup["status"] = "cleanup_failed"
+                cleanup["next_action"] = "Call lab_reset for this target before any further test."
+                state = self._read_state(ctx["name"])
+                state.update(status="cleanup_failed", target=ctx["name"], updated_at=int(time.time()))
+                try:
+                    self._write_state(ctx["name"], state)
+                except OSError:
+                    pass
             evidence["cleanup"] = cleanup
+
+        test_passed = outcome.get("passed") is True
+        cleanup_ok = cleanup.get("ok") is True and cleanup.get("status") == "reverted"
+        outcome.update(
+            target=ctx["name"], expect=expect, run_id=run_id, evidence=evidence,
+            test_passed=test_passed, cleanup_ok=cleanup_ok,
+            passed=test_passed and cleanup_ok, ok=test_passed and cleanup_ok,
+        )
+        if not cleanup_ok:
+            outcome["test_status"] = outcome["status"]
+            outcome["test_error_code"] = outcome.get("error_code")
+            outcome.update(status="cleanup_failed", error_code="cleanup_failed",
+                           next_action="Call lab_reset for this target before any further test.")
+        log_path = self.log_dir / f"{safe_file_name(ctx['name'])}-test-{run_id}.json"
+        outcome["result_log"] = str(log_path)
+        try:
+            log_path.write_text(json.dumps(redact(outcome), ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as exc:
+            outcome.pop("result_log", None)
+            outcome["log_error"] = str(exc)
+        return outcome
+
+    @staticmethod
+    def _test_error(exc: Exception, target: str) -> dict[str, Any]:
+        if isinstance(exc, HarnessError):
+            return exc.result(target)
+        return {
+            "ok": False, "status": "failed", "target": target, "error_code": "internal_error",
+            "message": str(exc), "next_action": "Inspect the saved test evidence and run lab_doctor.",
+        }
+
+    def _capture_crash(self, ctx: dict[str, Any], evidence: dict[str, Any]) -> bool:
+        session = self._windbg_call(ctx, "wm_session", {}, 15)
+        if not session.get("bugcheck"):
+            return False
+        evidence["event"] = {"kind": "bugcheck", "data": session["bugcheck"]}
+        raw_path = self.log_dir / f"{safe_file_name(ctx['name'])}-crash-{uuid.uuid4().hex}.txt"
+        report = self._windbg_call(ctx, "wm_analyze_crash", {"output_file": str(raw_path)}, 150)
+        raw = report.pop("raw", {}) or {}
+        stack = report.get("stack") or []
+        report["stack"] = stack[:12]
+        report["stack_frames_total"] = len(stack)
+        if (report.get("bugcheck") or {}).get("summary"):
+            report["bugcheck"]["summary"] = _clip(report["bugcheck"]["summary"], 600)
+        if not report.get("faulting") or not stack:
+            # Keep useful evidence available even when the native parser cannot interpret a format.
+            text = raw.get("analyze", "")
+            lines = text.splitlines()
+            selected = []
+            for i, line in enumerate(lines):
+                if re.search(r"ExceptionAddress:|Attempt to |FAULTING_|SYMBOL_NAME:|STACK_TEXT:", line):
+                    selected.extend(lines[i:i + 4])
+            report["diagnostic_excerpt"] = _clip("\n".join(selected) or text, 4000)
+        evidence["crash"] = report
+        evidence["crash_log"] = str(raw_path)
+        return bool(report.get("bugcheck"))
+
+    def _exercise_driver(
+        self, ctx: dict[str, Any], driver: Path, service_name: str,
+        expect: str, evidence: dict[str, Any],
+    ) -> dict[str, Any]:
+        session = self._windbg_call(ctx, "wm_session", {}, 15)
+        if str(session.get("exec_status", "")).upper() not in ("GO", "RUNNING"):
+            try:
+                self._windbg_call(ctx, "wm_run_cmd", {"cmd": "g", "timeout_ms": 5000}, 15)
+            except HarnessError as exc:
+                # The debugger startup's trailing g can win this state-check race.
+                if exc.details.get("result", {}).get("err", {}).get("code") != "target_running":
+                    raise
+                current = self._windbg_call(ctx, "wm_session", {}, 15)
+                if not current.get("attached") or str(current.get("exec_status", "")).upper() not in ("GO", "RUNNING"):
+                    raise
+        self._wait_for_tools(ctx, 120)
+        guest_path = str(PureWindowsPath(str(ctx["guest"]["deploy_dir"])) / driver.name)
+        evidence["copy"] = self._vmrun_guest(
+            ctx, ["copyFileFromHostToGuest", ctx["vmx_path"], str(driver), guest_path],
+            "copy driver to guest", timeout=90,
+        ).summary()
+        self._run_sc(ctx, ["delete", service_name], "delete stale driver service", check=False)
+        evidence["create"] = self._run_sc(
+            ctx, ["create", service_name, "type=", "kernel", "start=", "demand", "binPath=", guest_path],
+            "create driver service",
+        ).summary()
+
+        if expect == "crash":
+            start_box: dict[str, Any] = {}
+
+            def start_driver() -> None:
+                try:
+                    start_box["result"] = self._run_sc(
+                        ctx, ["start", service_name], "start driver service", check=False, timeout=12,
+                    ).summary()
+                except Exception as exc:
+                    start_box["result"] = {"error": str(exc)}
+
+            start_thread = threading.Thread(target=start_driver, daemon=True)
+            start_thread.start()
+            try:
+                deadline = time.monotonic() + 90
+                last_session: dict[str, Any] = {}
+                while time.monotonic() < deadline:
+                    last_session = self._windbg_call(ctx, "wm_session", {}, 15)
+                    if last_session.get("bugcheck"):
+                        break
+                    time.sleep(1)
+                if not last_session.get("bugcheck"):
+                    raise HarnessError(
+                        "bugcheck_timeout", "The expected crash did not reach a WinDbg bugcheck state.",
+                        "Inspect the saved service start and session evidence before retrying.",
+                        {"session": last_session},
+                    )
+            finally:
+                start_thread.join(15)
+                evidence["start"] = start_box.get("result", {"timed_out": start_thread.is_alive()})
+            self._capture_crash(ctx, evidence)
+            report = evidence.get("crash", {})
+            culprit = (report.get("probable_culprit") or {}).get("module", "")
+            fault_module = (report.get("faulting") or {}).get("module", "")
+            attributed = driver.stem.lower() in {
+                Path(str(culprit)).stem.lower(), str(fault_module).lower(),
+            }
+            passed = bool(report.get("bugcheck")) and attributed
+            return {
+                "ok": passed, "passed": passed,
+                "status": "expected_crash_observed" if passed else "crash_not_attributed",
+                "next_action": (
+                    "Inspect evidence.crash, patch the root cause, rebuild and run driver_test(expect=success)."
+                    if passed else "The crash is not attributed to the tested driver; inspect the saved crash evidence."
+                ),
+            }
+
+        evidence["start"] = self._run_sc(
+            ctx, ["start", service_name], "start driver service", check=False, timeout=60,
+        ).summary()
+        if evidence["start"]["exit_code"] != 0:
+            raise HarnessError("driver_start_failed", "The driver did not start successfully.",
+                               "Inspect evidence.start and evidence.crash before rebuilding.")
+        module = driver.stem
+        self._windbg_call(ctx, "wm_break_in", {"timeout_ms": 30000}, 45)
+        loaded = self._windbg_call(ctx, "wm_run_cmd", {"cmd": f"lm m {module}", "timeout_ms": 30000}, 45)
+        evidence["module_loaded"] = loaded
+        self._windbg_call(ctx, "wm_run_cmd", {"cmd": "g", "timeout_ms": 5000}, 15)
+        evidence["stop"] = self._run_sc(ctx, ["stop", service_name], "stop driver service").summary()
+        evidence["delete"] = self._run_sc(ctx, ["delete", service_name], "delete driver service").summary()
+        self._windbg_call(ctx, "wm_break_in", {"timeout_ms": 30000}, 45)
+        unloaded = self._windbg_call(ctx, "wm_run_cmd", {"cmd": f"lm m {module}", "timeout_ms": 30000}, 45)
+        evidence["module_after_unload"] = unloaded
+        self._windbg_call(ctx, "wm_run_cmd", {"cmd": "g", "timeout_ms": 5000}, 15)
+        loaded_names = parse_module_list(str(loaded.get("output", "")))
+        unloaded_names = parse_module_list(str(unloaded.get("output", "")))
+        evidence["verification"] = {
+            "module_loaded": module.lower() in loaded_names,
+            "module_unloaded": module.lower() not in unloaded_names,
+            "module_name": module,
+        }
+        if (module.lower() not in loaded_names or module.lower() in unloaded_names
+                or loaded.get("truncated_in_response") or unloaded.get("truncated_in_response")):
+            raise HarnessError(
+                "module_verification_failed", "WinDbg did not prove module load and unload.",
+                "Inspect evidence.module_loaded and evidence.module_after_unload before retrying.",
+            )
+        return {"ok": True, "passed": True, "status": "driver_cycle_passed",
+                "next_action": "The driver loaded and unloaded successfully; passed=true also confirms baseline cleanup."}
 
     def reset(self, requested: str | None = None) -> dict[str, Any]:
         ctx = self._context(requested)
+        if not ctx["vmrun"] or not ctx["snapshot"] or not Path(ctx["vmx_path"]).is_file():
+            raise HarnessError("reset_config_incomplete", "Cannot verify a baseline restore with missing VM configuration.",
+                               "Fix the VMX path, snapshot and vmrun path, then call lab_reset.")
         state = self._read_state(ctx["name"])
         shutdown: dict[str, Any] | None = None
         if pipe_exists(ctx["pipe_name"]):
@@ -886,12 +1046,15 @@ class Harness:
                 shutdown = self._windbg_call(ctx, "wm_shutdown", {}, 20)
             except HarnessError as exc:
                 shutdown = exc.result(ctx["name"])
-        pid = int(state.get("windbg_pid", 0) or 0)
+        pid = int(state.get("debugger_pid", state.get("windbg_pid", 0)) or 0)
         if pid:
             terminate_pid(pid)
         if ctx["vmrun"] and ctx["vmx_path"] and Path(ctx["vmx_path"]).is_file():
             if self._vm_is_running(ctx):
-                self._vmrun(ctx, ["stop", ctx["vmx_path"], "hard"], "stop target VM", check=False)
+                self._vmrun(ctx, ["stop", ctx["vmx_path"], "hard"], "stop target VM")
+            if ctx.get("kd_pipe_name") and not wait_for_pipe_absent(ctx["kd_pipe_name"], 15):
+                raise HarnessError("kd_pipe_release_timeout", "The stopped VM's KD pipe was not released.",
+                                   "Inspect the target's VirtualKD connection, then call lab_reset.")
             if ctx["snapshot"]:
                 self._vmrun(
                     ctx,
@@ -899,6 +1062,12 @@ class Harness:
                     "restore baseline snapshot",
                     timeout=120,
                 )
+        if pid and pid_running(pid):
+            raise HarnessError("debugger_stop_failed", "The target debugger process is still running.",
+                               "Close this target's debugger, then call lab_reset.")
+        if not wait_for_pipe_absent(ctx["pipe_name"], 10):
+            raise HarnessError("bridge_stop_failed", "The target debugger endpoint is still present.",
+                               "Inspect this target's debugger process, then call lab_reset.")
         final_state = {
             "version": 1,
             "target": ctx["name"],
@@ -927,7 +1096,7 @@ class Harness:
             ("guest.deploy_dir", ctx["guest"].get("deploy_dir")),
             ("host.vmrun_path", ctx["vmrun"]),
             ("host.vmmon64_path", ctx["vmmon"]),
-            ("host.windbg_path", ctx["windbg"]),
+            (f"host.{ctx['debugger_mode']}_path", ctx["debugger_path"]),
             ("bundled.windbg_mcp", Path(ctx["windbg_mcp"]).is_file()),
             ("bundled.mcpext", Path(ctx["mcpext"]).is_file()),
         ):
@@ -1072,6 +1241,29 @@ class Harness:
                 return True
         return False
 
+    def _launch_debugger(self, ctx: dict[str, Any], log_path: Path, kd_pipe: str) -> subprocess.Popen:
+        # A private cwd avoids console-debugger quoting/extension-alias quirks,
+        # including when the installed skill path contains spaces.
+        extension_dir = str(Path(ctx["mcpext"]).parent)
+        command = f'.load .\\mcpext.dll; !mcpext.start {ctx["pipe_name"]}; g'
+        headless = ctx["debugger_mode"] == "kd"
+        args = [
+            ctx["debugger_path"], "-logo", str(log_path),
+            "-bonc" if headless else "-b", "-c", command,
+            "-k", f"com:pipe,port={kd_pipe},resets=0,reconnect",
+        ]
+        if not headless:
+            return subprocess.Popen(args, close_fds=True, cwd=extension_dir)
+        # -noio leaves command input to the bridge even when stdin is EOF.
+        # File-backed output cannot fill an unread pipe or corrupt MCP stdout.
+        args.extend(["-noio", "-lines"])
+        with log_path.with_suffix(".console.log").open("wb") as output:
+            return subprocess.Popen(
+                args, close_fds=True, cwd=extension_dir, stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+
     def _launch_vmmon(self, ctx: dict[str, Any]) -> None:
         if not ctx["vmmon"]:
             raise HarnessError(
@@ -1079,10 +1271,15 @@ class Harness:
                 "vmmon64.exe is not configured or discoverable.",
                 "Run setup-host.ps1 so the elevated process can record its path.",
             )
+        startupinfo = None
+        if os.name == "nt":
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 1  # SW_SHOWNORMAL, even from a hidden MCP host.
         subprocess.Popen(
             [ctx["vmmon"]],
             close_fds=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            startupinfo=startupinfo,
         )
 
     def _wait_for_new_kd_pipe(self, before: set[str], timeout_seconds: int) -> str:
@@ -1167,10 +1364,11 @@ class Harness:
             except json.JSONDecodeError:
                 payload = {"text": text}
             if result.get("isError") or payload.get("ok") is False:
+                tip = payload.get("err", {}).get("tip")
                 raise HarnessError(
                     "windbg_tool_failed",
                     f"WinDbg tool failed: {tool}",
-                    "Use wm_session/debug_run evidence to correct the current debugger state.",
+                    tip if isinstance(tip, str) and tip else "Use wm_session/debug_run evidence to correct the current debugger state.",
                     {"result": payload},
                 )
             return payload
@@ -1239,6 +1437,15 @@ def _as_text(value: str | bytes | None) -> str:
     return value
 
 
+def parse_module_list(output: str) -> set[str]:
+    if not re.search(r"^\s*start\s+end\s+module name\s*$", output, re.MULTILINE | re.IGNORECASE):
+        raise HarnessError("module_output_invalid", "WinDbg did not return a complete module table.",
+                           "Inspect the saved debugger output before retrying the test.")
+    return {match.group(1).lower() for match in re.finditer(
+        r"^\s*[0-9a-fA-F`]{8,17}\s+[0-9a-fA-F`]{8,17}\s+(\S+)", output, re.MULTILINE
+    )}
+
+
 def parse_snapshots(output: str) -> list[str]:
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     if lines and lines[0].lower().startswith("total snapshots"):
@@ -1284,12 +1491,23 @@ def process_ids(image_name: str) -> list[int]:
 def pid_running(pid: int) -> bool:
     if pid <= 0:
         return False
-    process_query_limited_information = 0x1000
-    handle = ctypes.windll.kernel32.OpenProcess(process_query_limited_information, False, pid)
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
     if not handle:
         return False
-    ctypes.windll.kernel32.CloseHandle(handle)
-    return True
+    try:
+        # Exited processes can still be opened while Popen retains a handle.
+        return kernel.WaitForSingleObject(handle, 0) == 0x00000102  # WAIT_TIMEOUT
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def terminate_pid(pid: int) -> None:

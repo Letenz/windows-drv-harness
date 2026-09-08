@@ -3,6 +3,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'powershell-env.ps1')
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $skillDir = Split-Path -Parent $scriptDir
 $repoRoot = (Resolve-Path (Join-Path $skillDir "..\..")).Path
@@ -45,7 +46,7 @@ if ($actualExeHash -ne $manifest.artifacts.'windbg-mcp.exe' -or $actualDllHash -
 }
 
 $python = Get-HealthyPython
-& $python.File @($python.Prefix) -m py_compile (Join-Path $scriptDir "harness_core.py") $harnessMcp
+& $python.File @($python.Prefix) -B -c "import ast,pathlib,sys; [ast.parse(pathlib.Path(p).read_text(encoding='utf-8-sig'), filename=p) for p in sys.argv[1:]]" (Join-Path $scriptDir "harness_core.py") $harnessMcp
 if ($LASTEXITCODE -ne 0) { throw "Harness MCP Python validation failed." }
 
 $vmwareMcpInstalled = $false
@@ -77,6 +78,7 @@ if ($InstallRawVmwareMcp) {
   mcpext = $mcpext
   windbg_mcp_version = $manifest.version
   windbg_mcp_source_commit = $manifest.commit
+  windbg_mcp_source_dirty = [bool]$manifest.source_dirty
   raw_vmware_mcp_installed = $vmwareMcpInstalled
   next_action = "Run detect-mcp.ps1, then register-mcp.ps1 -Apply if the server is not registered."
 } | ConvertTo-Json -Depth 5
